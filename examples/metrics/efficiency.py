@@ -42,3 +42,23 @@ class TokenAmountMetric(BaseMetric):
         }
         return full_results["num_tokens_read(k)"]
 
+
+
+# Variant B on Qwen3.5-4B: the protocol reports the assistant turns of each conversation.
+@SingleTurnOrChatMetric.register_metric("num_turns")
+class NumTurnsMetric(BaseMetric):
+    """
+    Counts the assistant messages of the conversation.
+    """
+
+    def score(
+        self,
+        prompt: str,
+        groundtruth: str,
+        completion: Optional[str],
+        messages: Optional[List[Dict[str, str]]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        if messages is None:
+            raise ValueError("`messages` must be provided for NumTurnsMetric.")
+        return float(sum(m["role"] == "assistant" for m in messages))

@@ -6,10 +6,39 @@ import io
 import multiprocessing
 import os
 import signal
+import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional
 
 from collabllm.metric import SingleTurnOrChatMetric, BaseMetric
+
+# Variant B on Qwen3.5-4B: the training environment holds numpy 2 and Python 3.12.
+# BigCodeBench's unit tests need the pinned packages of its requirements-eval.txt
+# (numpy 1.21, Python 3.10). With BIGCODEBENCH_PYTHON set to the interpreter of
+# such an environment, each check runs there in a subprocess.
+_LIMITS = dict(max_as_limit=300 * 1024, max_data_limit=300 * 1024, max_stack_limit=300 * 1024,
+               min_time_limit=60, gt_time_limit=60)
+_MARK = "__PASS_RATE_RESULT__"
+_RUNNER = f"""
+import json, sys
+from bigcodebench.eval import untrusted_check
+a = json.load(sys.stdin)
+res = untrusted_check(a["code"], a["test"], a["entry_point"], **a["limits"])
+print("{_MARK}" + json.dumps({{"status": res[0], "details": res[1]}}, default=str), flush=True)
+"""
+
+
+def _check_in_subprocess(python: str, code: str, test: str, entry_point: str):
+    proc = subprocess.run(
+        [python, "-c", _RUNNER],
+        input=json.dumps({"code": code, "test": test, "entry_point": entry_point, "limits": _LIMITS}),
+        capture_output=True, text=True, timeout=600,
+    )
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(_MARK):
+            out = json.loads(line[len(_MARK):])
+            return out["status"], out["details"]
+    raise RuntimeError(f"no result from {python} (exit {proc.returncode}): {proc.stderr[-2000:]}")
 
 
 @SingleTurnOrChatMetric.register_metric("pass_rate")
@@ -33,17 +62,12 @@ class PassRateMetric(BaseMetric):
         if completion is None:
             raise ValueError("`completion` (candidate code) must be provided.")
 
-        from bigcodebench.eval import untrusted_check
-        res = untrusted_check(
-            completion,
-            metadata["test"],
-            metadata["entry_point"],
-            max_as_limit=300 * 1024,
-            max_data_limit=300 * 1024,
-            max_stack_limit=300 * 1024,
-            min_time_limit=60,
-            gt_time_limit=60
-        )
+        python = os.environ.get("BIGCODEBENCH_PYTHON")
+        if python:
+            res = _check_in_subprocess(python, completion, metadata["test"], metadata["entry_point"])
+        else:
+            from bigcodebench.eval import untrusted_check
+            res = untrusted_check(completion, metadata["test"], metadata["entry_point"], **_LIMITS)
         passed, info = res[0] == "pass", res[1]
 
         print(info)

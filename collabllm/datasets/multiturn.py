@@ -55,6 +55,7 @@ import random
 import numpy as np
 from typing import Any, Dict, List, Optional, Sequence, Union
 from collabllm.prompts import SYSTEM_PROMPT
+from collabllm.datasets.split import task_id
 from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
 
 _REQUIRED: set[str] = {
@@ -253,6 +254,55 @@ class MultiturnDataset:
                         }
                     )
         return flat
+
+    # ------------------------------------------------------------------ #
+    # Task-level selection                                               #
+    # ------------------------------------------------------------------ #
+    # Variant B on Qwen3.5-4B: training and validation take the tasks of the group's split
+    # file, so that every release row of a task stays on one side of the split.
+    def select_tasks(
+        self,
+        task_ids: Sequence[str],
+        *,
+        task_key: str = "single_turn_prompt",
+    ) -> "MultiturnDataset":
+        """
+        Keep only the rows of the given single-turn tasks, so that every row
+        of a task stays on one side of a split. Raises if an id has no row.
+        """
+        keep = set(task_ids)
+        self.data = [r for r in self.data if task_id(r[task_key]) in keep]
+        missing = keep - {task_id(r[task_key]) for r in self.data}
+        if missing:
+            raise ValueError(f"{len(missing)} task ids have no row, e.g. {sorted(missing)[:3]}")
+        logger.info(f"Kept {len(self.data)} rows of {len(keep)} tasks (key: {task_key})")
+        return self
+
+    def task_items(
+        self,
+        task_ids: Sequence[str],
+        *,
+        task_key: str = "single_turn_prompt",
+    ) -> List[Dict[str, Any]]:
+        """
+        One single-turn item per task id, in the order of `task_ids`:
+        {task_id, single_turn_prompt, single_turn_completion, single_turn_metadata}.
+        """
+        first: Dict[str, Dict[str, Any]] = {}
+        for r in self.data:
+            first.setdefault(task_id(r[task_key]), r)
+        missing = [t for t in task_ids if t not in first]
+        if missing:
+            raise ValueError(f"{len(missing)} task ids have no row, e.g. {missing[:3]}")
+        return [
+            {
+                "task_id": t,
+                "single_turn_prompt": first[t]["single_turn_prompt"],
+                "single_turn_completion": first[t]["single_turn_completion"],
+                "single_turn_metadata": first[t]["single_turn_metadata"],
+            }
+            for t in task_ids
+        ]
 
     # ------------------------------------------------------------------ #
     # SFT                                                                #

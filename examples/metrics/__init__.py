@@ -1,5 +1,6 @@
 from .accuracy import *
 from .bleu import *
+from .clarification import *
 from .efficiency import *
 from .interactivity import *
 from .pass_rate import *

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import copy
 import logging
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import random
@@ -17,6 +17,7 @@ from collabllm import ENABLE_COLLABLLM_LOGGING
 from collabllm.prompts import COLLABLLM_TERMINATION_SIGNAL
 from collabllm.modules import LLMCollaborator, UserSimulator
 from collabllm.utils.format import is_conversational
+from collabllm.asking import answer_question, generate_with_asking
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,9 @@ VALID_VLLM_SAMPLING_PARAMS = {
     "temperature", "top_p", "top_k", "min_p", "seed", "stop", "stop_token_ids",
     "bad_words", "ignore_eos", "max_tokens", "min_tokens", "logprobs",
     "prompt_logprobs", "detokenize", "skip_special_tokens",
-    "spaces_between_special_tokens", "truncate_prompt_tokens"
+    "spaces_between_special_tokens", "truncate_prompt_tokens",
+    # Variant B on Qwen3.5-4B: PIR's Abg-CoQA response keeps the </asking> at which it stops.
+    "include_stop_str_in_output",
 }
 
 class ChatSessionSimulator:
@@ -41,7 +44,7 @@ class ChatSessionSimulator:
         self,
         *,
         task_desc: str,
-        single_turn_prompt: str,
+        single_turn_prompt: Union[str, List[str]],
         chat_history: List[Dict[str, str]],
         assistant_generation_kwargs: Dict[str, Any],
         user_generation_kwargs: Dict[str, Any],
@@ -52,23 +55,53 @@ class ChatSessionSimulator:
         local_model: Optional[PreTrainedModel] = None,
         local_tokenizer: Optional[PreTrainedTokenizerBase] = None,
         vllm_base_model: Optional = None,
+        # Variant B on Qwen3.5-4B: the test of docs/evaluation-protocols.md serves every model
+        # with vLLM on one GPU: a saved adapter, Qwen3.5's thinking switch, the 16,384-token context, PIR's system prompt
+        # and interactive mode, and reasoning traces removed from the history.
+        lora_path: Optional[str] = None,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+        max_model_len: Optional[int] = None,
+        system_prompt: Optional[str] = None,
+        strip_reasoning: bool = False,
+        asking_user_kwargs: Optional[Dict[str, Any]] = None,
+        max_asking: int = 5,
         max_workers: int = 8,
         verbose: bool = True,
     ) -> List[List[Dict[str, str]]]:
         """
         Simulate *num_samples* conversations in parallel (internally batched).
 
+        `single_turn_prompt` is one task for all sessions, or a list with one
+        task per session; a list sets `num_samples` to its length.
+        With vLLM, `lora_path` serves a saved adapter, `chat_template_kwargs`
+        go to the chat template (e.g. {"enable_thinking": False}), and
+        `max_model_len` ends a session whose next prompt fills the context.
+        `system_prompt` replaces CollabLLM's in the sessions that get one.
+        `strip_reasoning` keeps in the history only the text after the last
+        </think> of an assistant message, and the whole output in its "trace".
+        With vLLM, `asking_user_kwargs` turns on PIR's interactive mode: the
+        model generating the user's replies answers each <asking> question of
+        an assistant turn, at most `max_asking` per turn (collabllm/asking.py).
+
         Returns
         -------
         List[List[Dict[str, str]]]
             A list of `num_samples` full chat transcripts.
         """
+        # Variant B on Qwen3.5-4B: a batch holds the conversations of many tasks, so that
+        # vLLM generates the assistant turns of the whole batch in one call.
+        if isinstance(single_turn_prompt, (list, tuple)):
+            task_prompts = list(single_turn_prompt)
+            num_samples = len(task_prompts)
+        else:
+            task_prompts = [single_turn_prompt] * num_samples
+
         # ------------------------------------------------------------------ #
         # 0 · Validation / defaults                                          #
         # ------------------------------------------------------------------ 
         self._validate_session_inputs(
             task_desc,
-            single_turn_prompt,
+            task_prompts,
             max_new_turns,
             local_model,
             local_tokenizer,
@@ -85,7 +118,7 @@ class ChatSessionSimulator:
         ]
         # for increasing sample diversity
         for sess in sessions[:int(num_samples * add_system_prompt_ratio)]:
-            sess.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+            sess.insert(0, {"role": "system", "content": system_prompt or SYSTEM_PROMPT})
 
         current_roles = [
             self._determine_starting_role(hist) for hist in sessions
@@ -95,10 +128,10 @@ class ChatSessionSimulator:
         user_sims = [
             UserSimulator(
                 task_desc=task_desc,
-                single_turn_prompt=single_turn_prompt,
+                single_turn_prompt=task_prompts[i],
                 **user_generation_kwargs,
             )
-            for _ in range(num_samples)
+            for i in range(num_samples)
         ]
 
         # Optional PEFT materialisation for vLLM
@@ -165,13 +198,32 @@ class ChatSessionSimulator:
                     responses = {fut_to_i[f]: f.result() for f in fut_to_i}
             else:
                 batch_sess = [sessions[i] for i in asst_idx]
-                if vllm_base_model is not None:
+                # Variant B on Qwen3.5-4B: PIR's interactive mode, in which the simulated user
+                # answers the <asking> questions inside the turn.
+                if vllm_base_model is not None and asking_user_kwargs is not None:
+                    outs = self._batch_generate_with_asking(
+                        batch_sess,
+                        [task_prompts[i] for i in asst_idx],
+                        task_desc,
+                        vllm_base_model,
+                        assistant_generation_kwargs,
+                        asking_user_kwargs,
+                        lora_path=lora_path,
+                        chat_template_kwargs=chat_template_kwargs,
+                        max_model_len=max_model_len,
+                        max_asking=max_asking,
+                        max_workers=max_workers,
+                    )
+                elif vllm_base_model is not None:
                     outs = self._batch_generate_with_vllm(
                         batch_sess,
                         vllm_base_model,
                         local_model,
                         model_name,
                         assistant_generation_kwargs,
+                        lora_path=lora_path,
+                        chat_template_kwargs=chat_template_kwargs,
+                        max_model_len=max_model_len,
                     )
                 else:
                     outs = self._batch_generate_with_huggingface(
@@ -184,8 +236,19 @@ class ChatSessionSimulator:
 
             # --- post-process assistant replies --- #
             for i, resp in responses.items():
+                # Variant B on Qwen3.5-4B: a conversation that fills the context ends there.
+                if resp is None:
+                    current_roles[i] = "terminated"
+                    active.discard(i)
+                    continue
                 self._log_response(f"assistant (Turn {len(sessions[i])})", resp)
-                sessions[i].append({"role": "assistant", "content": resp})
+                # Variant B on Qwen3.5-4B: the protocol keeps reasoning traces, such as PIR's,
+                # out of the history that the next turns read.
+                if strip_reasoning and "</think>" in resp:
+                    sessions[i].append({"role": "assistant", "content": resp.rsplit("</think>", 1)[1].strip(),
+                                        "trace": resp})
+                else:
+                    sessions[i].append({"role": "assistant", "content": resp})
 
                 msg_budget[i] -= 1
 
@@ -209,30 +272,109 @@ class ChatSessionSimulator:
         local_model,
         model_name: str,
         generation_kwargs: Dict[str, Any],
-        return_outputs: bool = False
-    ) -> List[str]:
-        """Batched vLLM generation (returns list of responses)."""
+        return_outputs: bool = False,
+        lora_path: Optional[str] = None,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+        max_model_len: Optional[int] = None,
+    ) -> List[Optional[str]]:
+        """
+        Batched vLLM generation (returns list of responses).
+
+        With `max_model_len`, each request generates at most the tokens left in
+        the context, and a conversation whose prompt leaves none gets None.
+        """
         from vllm.lora.request import LoRARequest
 
+        sampling_kwargs = self._sampling_kwargs(generation_kwargs)
         sampling_params = self._convert_to_sampling_params(generation_kwargs)
-        peft_dir = self._get_peft_dir(model_name)
-        if hasattr(local_model, "peft_config") and os.path.exists(peft_dir):
-            logger.info(f"Using PEFT checkpoint from {peft_dir}")
-            lora_req = LoRARequest("interactive_adapter", 1, peft_dir)
+        # Variant B on Qwen3.5-4B: the evaluated adapter is a saved folder, not a model in memory.
+        if lora_path is not None:
+            lora_req = LoRARequest("adapter", 1, lora_path)
         else:
-            lora_req = None
+            peft_dir = self._get_peft_dir(model_name)
+            if hasattr(local_model, "peft_config") and os.path.exists(peft_dir):
+                logger.info(f"Using PEFT checkpoint from {peft_dir}")
+                lora_req = LoRARequest("interactive_adapter", 1, peft_dir)
+            else:
+                lora_req = None
 
-        # vLLM can accept a list of message histories; returns list[str]
-        if is_conversational({"prompt": batch_messages[0]}):
-            outs = vllm_base_model.chat(batch_messages, sampling_params=sampling_params, lora_request=lora_req, use_tqdm=False)
-        else:
-            outs = vllm_base_model.generate(batch_messages, sampling_params=sampling_params, lora_request=lora_req, use_tqdm=False)
+        conversational = is_conversational({"prompt": batch_messages[0]})
+        if not conversational or max_model_len is None:
+            # vLLM can accept a list of message histories; returns list[str]
+            if conversational:
+                outs = vllm_base_model.chat(batch_messages, sampling_params=sampling_params, lora_request=lora_req,
+                                            chat_template_kwargs=chat_template_kwargs, use_tqdm=False)
+            else:
+                outs = vllm_base_model.generate(batch_messages, sampling_params=sampling_params, lora_request=lora_req, use_tqdm=False)
 
-        if return_outputs:
-            return outs
-        
-        generated_texts = [out.outputs[0].text for out in outs]
-        return generated_texts
+            if return_outputs:
+                return outs
+
+            generated_texts = [out.outputs[0].text for out in outs]
+            return generated_texts
+
+        from vllm.sampling_params import SamplingParams
+
+        # Variant B on Qwen3.5-4B: each turn generates at most the tokens left in the protocol's 16,384-token context.
+        tokenizer = vllm_base_model.get_tokenizer()
+        texts: List[Optional[str]] = [None] * len(batch_messages)
+        run, params = [], []
+        for i, msgs in enumerate(batch_messages):
+            ids = tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
+                                                **(chat_template_kwargs or {}))
+            if hasattr(ids, "keys"):
+                ids = ids["input_ids"]
+            max_tokens = min(sampling_kwargs["max_tokens"], max_model_len - len(ids))
+            if max_tokens > 0:
+                run.append(i)
+                params.append(SamplingParams(**{**sampling_kwargs, "max_tokens": max_tokens}))
+        if run:
+            outs = vllm_base_model.chat([batch_messages[i] for i in run], sampling_params=params, lora_request=lora_req,
+                                        chat_template_kwargs=chat_template_kwargs, use_tqdm=False)
+            for i, out in zip(run, outs):
+                texts[i] = out.outputs[0].text
+        return texts
+
+    def _batch_generate_with_asking(
+        self,
+        batch_messages: List[List[Dict[str, str]]],
+        task_prompts: List[str],
+        task_desc: str,
+        vllm_base_model,
+        generation_kwargs: Dict[str, Any],
+        user_kwargs: Dict[str, Any],
+        *,
+        lora_path: Optional[str],
+        chat_template_kwargs: Optional[Dict[str, Any]],
+        max_model_len: Optional[int],
+        max_asking: int,
+        max_workers: int,
+    ) -> List[Optional[str]]:
+        """PIR's interactive mode: one assistant turn per conversation, with the
+        user's replies to its <asking> questions inside it."""
+        from vllm.lora.request import LoRARequest
+
+        tokenizer = vllm_base_model.get_tokenizer()
+        prompt_ids = []
+        for msgs in batch_messages:
+            ids = tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
+                                                **(chat_template_kwargs or {}))
+            prompt_ids.append(list(ids["input_ids"] if hasattr(ids, "keys") else ids))
+
+        def answer(k, question, pauses):
+            return answer_question(question, task_desc=task_desc, single_turn_prompt=task_prompts[k],
+                                   history=batch_messages[k], pauses=pauses, **user_kwargs)
+
+        return generate_with_asking(
+            vllm_base_model,
+            prompt_ids,
+            self._sampling_kwargs(generation_kwargs),
+            answer,
+            lora_request=LoRARequest("adapter", 1, lora_path) if lora_path is not None else None,
+            max_asking=max_asking,
+            max_model_len=max_model_len,
+            max_workers=max_workers,
+        )
 
     def _batch_generate_with_huggingface(
         self,
@@ -333,8 +475,9 @@ class ChatSessionSimulator:
         if not isinstance(task_desc, str) or not task_desc.strip():
             raise ValueError("`task_desc` must be a non-empty string.")
 
-        if not isinstance(single_turn_prompt, str) or not single_turn_prompt.strip():
-            raise ValueError("`single_turn_prompt` must be a non-empty string.")
+        prompts = single_turn_prompt if isinstance(single_turn_prompt, list) else [single_turn_prompt]
+        if not all(isinstance(p, str) and p.strip() for p in prompts):
+            raise ValueError("`single_turn_prompt` must be a non-empty string or a list of them.")
 
         if not isinstance(max_new_turns, int) or max_new_turns < 0:
             raise ValueError("`max_new_turns` must be an integer ≥ 0.")
@@ -384,6 +527,10 @@ class ChatSessionSimulator:
         """
         from vllm.sampling_params import SamplingParams
 
+        return SamplingParams(**self._sampling_kwargs(generation_kwargs))
+
+    def _sampling_kwargs(self, generation_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """The valid SamplingParams fields of `generation_kwargs`, with max_tokens 1024 by default."""
         # Filter valid parameters
         generation_kwargs = copy.deepcopy(generation_kwargs)
         generation_kwargs.pop('model', None)  # 'model' is not a sampling param
@@ -400,7 +547,7 @@ class ChatSessionSimulator:
         if unmapped_params:
             logger.warning(f"Unmapped VLLM parameters: {unmapped_params}")
         
-        return SamplingParams(**sampling_kwargs)
+        return sampling_kwargs
     
     def _should_terminate_conversation(self, response: str) -> bool:
         """

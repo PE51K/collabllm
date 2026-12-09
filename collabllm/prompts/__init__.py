@@ -15,3 +15,8 @@ with open(osp.join(current_dir, 'extract_multiturn_completion.txt'), 'r') as f:
 
 with open(osp.join(current_dir, 'user_simulator.txt'), 'r') as f:
     USER_SIMULATOR_PROMPT = f.read()
+
+# Variant B on Qwen3.5-4B: PIR's user simulator, which answers an <asking> question of PIR's model in its interactive
+# mode (verl-tool's user_simulator_collab_prompt.txt)
+with open(osp.join(current_dir, 'asking_user.txt'), 'r') as f:
+    ASKING_USER_PROMPT = f.read()
