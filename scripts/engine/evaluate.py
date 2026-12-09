@@ -30,11 +30,22 @@ others from the multi-turn release named in the split file; without it, the
 test split of the dataset class. --eval_size keeps the first N.
 
 Outputs in --output_dir:
-  eval_details.jsonl  one line per task: task_id, metrics, errors, messages;
-                      a rerun skips the tasks it holds
-  eval_results.json   per metric the mean, its standard error, the number of
-                      scored tasks and of tasks whose metric failed; the API
-                      calls and tokens by model; the arguments
+  eval_details.jsonl       one line per task: task_id, metrics, errors,
+                           messages; a rerun skips the tasks it holds
+  eval_conversations.jsonl the conversations that a stop at the API limit
+                           left unscored; a rerun scores them first
+  eval_results.json        per metric the mean, its standard error, the number
+                           of scored tasks and of tasks whose metric failed;
+                           "complete"; the API calls and tokens by model; the
+                           arguments
+
+Variant B on Qwen3.5-4B: a 401 or a 402 from the API, or a 429 after the
+retries of its caller, stops the run (collabllm/api_limit.py). The scored
+tasks stay in eval_details.jsonl, the conversations simulated but not scored
+go to eval_conversations.jsonl, eval_results.json gets "complete": false, and
+the process exits with code 75. The same command, rerun after the limit
+resets, scores the saved conversations and simulates the rest; the
+conversations of the batch that the stop interrupted are simulated again.
 
 Example: the CollabLLM offline DPO adapter of Qwen3.5-4B on the test tasks of MATH-Hard
 -------
@@ -69,6 +80,7 @@ import logging
 import math
 import os
 import statistics
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -77,6 +89,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import litellm
 from dotenv import load_dotenv
 
+from collabllm.api_limit import EXIT_API_LIMIT, stops
 from collabllm.datasets.multiturn import MultiturnDataset
 from collabllm.datasets.split import key_text, load_split, task_id
 from collabllm.prompts import SYSTEM_PROMPT
@@ -215,8 +228,9 @@ class ApiUsage:
 # --------------------------------------------------------------------------- #
 def score(item: Dict[str, Any], messages: List[Dict[str, str]], metric_names: List[str],
           metric_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-    """All metrics of one conversation; a metric that raises gets None and its error. The metrics read the
-    messages without their reasoning traces."""
+    """All metrics of one conversation; a metric that raises gets None and its error, except an error that stops
+    the run (collabllm/api_limit.py), which score() raises. The metrics read the messages without their reasoning
+    traces."""
     chat = [{"role": m["role"], "content": m["content"]} for m in strip_system_prompt(messages)]
     metrics: Dict[str, Optional[float]] = {}
     errors: Dict[str, str] = {}
@@ -225,6 +239,9 @@ def score(item: Dict[str, Any], messages: List[Dict[str, str]], metric_names: Li
             metrics[name] = float(_score_one_metric(name, chat, metric_kwargs, item["single_turn_prompt"],
                                                     item["single_turn_completion"], item["single_turn_metadata"]))
         except Exception as e:  # noqa: BLE001  a judge or a sandbox can fail in many ways
+            # Variant B on Qwen3.5-4B: a failure recorded at the OpenRouter limit would be skipped by every rerun.
+            if stops(e):
+                raise
             metrics[name] = None
             errors[name] = f"{type(e).__name__}: {e}"[:2000]
     return {"task_id": item["task_id"], "metrics": metrics, "errors": errors, "messages": messages}
@@ -300,6 +317,7 @@ def main():
     args = parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     details_path = os.path.join(args.output_dir, "eval_details.jsonl")
+    pending_path = os.path.join(args.output_dir, "eval_conversations.jsonl")
     results_path = os.path.join(args.output_dir, "eval_results.json")
 
     items = load_items(args)
@@ -307,11 +325,22 @@ def main():
     if os.path.exists(details_path):
         with open(details_path, encoding="utf-8") as f:
             done = {json.loads(line)["task_id"] for line in f}
+    # Variant B on Qwen3.5-4B: the conversations that a stop at the OpenRouter limit left unscored.
+    conversations: Dict[str, List[Dict[str, str]]] = {}
+    if os.path.exists(pending_path):
+        with open(pending_path, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                if r["task_id"] not in done:
+                    conversations[r["task_id"]] = r["messages"]
     todo = [it for it in items if it["task_id"] not in done]
-    logger.info(f"{len(items)} tasks, {len(items) - len(todo)} already scored, {len(todo)} to run")
+    to_score = [it for it in todo if it["task_id"] in conversations]
+    to_simulate = [it for it in todo if it["task_id"] not in conversations]
+    logger.info(f"{len(items)} tasks, {len(items) - len(todo)} already scored, {len(to_score)} simulated and not "
+                f"scored, {len(to_simulate)} to simulate")
 
     previous = {}
-    if done and os.path.exists(results_path):
+    if (done or conversations) and os.path.exists(results_path):
         with open(results_path, encoding="utf-8") as f:
             previous = json.load(f).get("api_usage", {})
     usage = ApiUsage(previous)
@@ -324,50 +353,81 @@ def main():
             system_prompt = f.read()
 
     start = time.time()
+    scored = set()
+    stopped: List[BaseException] = []  # the API error that stopped the run
     if todo:
-        llm, lora_path = load_llm(args)
         write_lock = threading.Lock()
         with open(details_path, "a", encoding="utf-8") as out, \
                 ThreadPoolExecutor(args.max_metric_workers) as pool:
 
             def score_and_write(item, messages):
-                rec = score(item, messages, args.eval_metric_names, args.eval_generation_kwargs)
+                if stopped:
+                    return
+                try:
+                    rec = score(item, messages, args.eval_metric_names, args.eval_generation_kwargs)
+                except Exception as e:  # noqa: BLE001
+                    if not stops(e):
+                        raise
+                    stopped.append(e)
+                    return
                 with write_lock:
                     out.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     out.flush()
+                    scored.add(item["task_id"])
 
-            futures = []
-            for b in range(0, len(todo), args.batch_size):
-                batch = todo[b: b + args.batch_size]
-                t0 = time.time()
-                if args.single_call:
-                    sessions = answer_once(llm, lora_path, batch, args, assistant_kwargs, system_prompt)
-                else:
-                    sessions = ChatSessionSimulator().run_chat_simulation(
-                        task_desc=task_desc,
-                        single_turn_prompt=[it["single_turn_prompt"] for it in batch],
-                        chat_history=None,
-                        assistant_generation_kwargs=assistant_kwargs,
-                        user_generation_kwargs=args.user_generation_kwargs,
-                        max_new_turns=args.max_turns,
-                        add_system_prompt_ratio=1.0 if args.add_system_prompt else 0.0,
-                        vllm_base_model=llm,
-                        lora_path=lora_path,
-                        chat_template_kwargs=args.chat_template_kwargs,
-                        max_model_len=args.max_model_len,
-                        system_prompt=system_prompt,
-                        strip_reasoning=True,
-                        asking_user_kwargs=args.user_generation_kwargs if args.interactive_asking else None,
-                        max_asking=args.max_asking,
-                        max_workers=args.max_user_workers,
-                        verbose=False,
-                    )
-                futures += [pool.submit(score_and_write, it, msgs) for it, msgs in zip(batch, sessions)]
-                logger.info(f"simulated tasks {b + 1}-{b + len(batch)} of {len(todo)} in {time.time() - t0:.0f} s")
+            futures = [pool.submit(score_and_write, it, conversations[it["task_id"]]) for it in to_score]
+            try:
+                if to_simulate:
+                    llm, lora_path = load_llm(args)
+                for b in range(0, len(to_simulate), args.batch_size):
+                    if stopped:
+                        break
+                    batch = to_simulate[b: b + args.batch_size]
+                    t0 = time.time()
+                    if args.single_call:
+                        sessions = answer_once(llm, lora_path, batch, args, assistant_kwargs, system_prompt)
+                    else:
+                        sessions = ChatSessionSimulator().run_chat_simulation(
+                            task_desc=task_desc,
+                            single_turn_prompt=[it["single_turn_prompt"] for it in batch],
+                            chat_history=None,
+                            assistant_generation_kwargs=assistant_kwargs,
+                            user_generation_kwargs=args.user_generation_kwargs,
+                            max_new_turns=args.max_turns,
+                            add_system_prompt_ratio=1.0 if args.add_system_prompt else 0.0,
+                            vllm_base_model=llm,
+                            lora_path=lora_path,
+                            chat_template_kwargs=args.chat_template_kwargs,
+                            max_model_len=args.max_model_len,
+                            system_prompt=system_prompt,
+                            strip_reasoning=True,
+                            asking_user_kwargs=args.user_generation_kwargs if args.interactive_asking else None,
+                            max_asking=args.max_asking,
+                            max_workers=args.max_user_workers,
+                            verbose=False,
+                        )
+                    for it, msgs in zip(batch, sessions):
+                        conversations[it["task_id"]] = msgs
+                    futures += [pool.submit(score_and_write, it, msgs) for it, msgs in zip(batch, sessions)]
+                    logger.info(f"simulated tasks {b + 1}-{b + len(batch)} of {len(to_simulate)} "
+                                f"in {time.time() - t0:.0f} s")
+            except Exception as e:  # noqa: BLE001
+                if not stops(e):
+                    raise
+                stopped.append(e)
             for fut in futures:
                 fut.result()
 
+    unscored = {t: m for t, m in conversations.items() if t not in scored}
+    if stopped and unscored:
+        with open(pending_path, "w", encoding="utf-8") as f:
+            for t, m in unscored.items():
+                f.write(json.dumps({"task_id": t, "messages": m}, ensure_ascii=False) + "\n")
+    elif os.path.exists(pending_path):
+        os.remove(pending_path)
+
     results = aggregate(details_path, items, args.eval_metric_names)
+    results["complete"] = not stopped
     results["api_usage"] = usage.by_model
     results["wall_seconds_last_run"] = round(time.time() - start, 1)
     results["args"] = vars(args)
@@ -379,6 +439,12 @@ def main():
         logger.info(f"{name}: {mean}{se} (n={m['n']}, failed={m['failed']})")
     if "abg_coqa" in results:
         logger.info(f"Abg-CoQA: {results['abg_coqa']}")
+    if stopped:
+        e = stopped[0]
+        logger.error(f"stopped at the API limit ({type(e).__name__}: {str(e)[:300]}): {results['tasks']} of "
+                     f"{len(items)} tasks scored, {len(unscored)} conversations saved in {pending_path}; rerun the "
+                     f"same command after the limit resets")
+        sys.exit(EXIT_API_LIMIT)
 
 
 if __name__ == "__main__":

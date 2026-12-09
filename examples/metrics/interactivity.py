@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional
 
 import litellm
 
+from collabllm.api_limit import stops
 from collabllm.metric import SingleTurnOrChatMetric, BaseMetric
 from collabllm.utils.extract_json_reliable import extract_json
 
@@ -93,6 +94,9 @@ class InteractivityMetric(BaseMetric):
                     **self.llm_kwargs, messages=[{"role": "user", "content": eval_prompt}], num_retries=1
                 ).choices[0].message.content
             except Exception as e:
+                # Variant B on Qwen3.5-4B: the OpenRouter limit stops the evaluation (collabllm/api_limit.py).
+                if stops(e, last_attempt=i == self.num_retries - 1):
+                    raise
                 import time
                 time.sleep(self.retry_after)
                 logger.error(f"[retry={i + 1}] Error during LLM call: {e}")

@@ -8,7 +8,8 @@ goes on, at most `max_asking` times. The user answers with PIR's prompt and
 client rules (verl-tool's user_simulator_collab.py and
 simulator_client_collab.py): the hidden single-turn task, the conversation so
 far, the question as the message, the "response" field of its JSON, 3 attempts,
-then one of PIR's fallback replies.
+then one of PIR's fallback replies; an error of collabllm/api_limit.py stops
+the evaluation in place of the fallback.
 
 Variant B on Qwen3.5-4B: the protocol tests PIR's models in CollabLLM's
 harness, and PIR's own loop runs only inside verl-tool's GRPO training.
@@ -24,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import litellm
 
+from collabllm.api_limit import stops
 from collabllm.prompts import ASKING_USER_PROMPT
 from collabllm.utils.extract_json_reliable import extract_json
 
@@ -76,6 +78,10 @@ def answer_question(
                 raise ValueError(f"missing keys: {list(payload)}")
             return str(payload["response"])
         except Exception as e:  # noqa: BLE001  PIR's client retries on any failure
+            # Variant B on Qwen3.5-4B: at the OpenRouter limit the evaluation stops in place of falling back to
+            # one of PIR's replies (collabllm/api_limit.py).
+            if stops(e, last_attempt=attempt == attempts - 1):
+                raise
             logger.warning(f"asking user, attempt {attempt + 1} of {attempts}: {type(e).__name__}: {e}"[:300])
     return random.choice(FALLBACK_REPLIES)
 
