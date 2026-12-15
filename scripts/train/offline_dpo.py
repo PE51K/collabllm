@@ -40,7 +40,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 WANDB__SERVICE_WAIT=300 torchrun --master_port=5650
 
 from __future__ import annotations
 
-import argparse, os, json
+import argparse, os, json, math
 from typing import Tuple, Optional
 
 import torch
@@ -52,8 +52,44 @@ from transformers import (
 import torch.distributed as dist
 from peft import PeftConfig, PeftModel, LoraConfig, get_peft_model
 from collabllm.datasets.multiturn import MultiturnDataset
-from trl import DPOConfig, DPOTrainer
+# docs/reproduction.md, CollabLLM: offline DPO, from SFT, training_framework: "TRL 0.18.1's DPO computation ported to
+# transformers 5.22.2, no DeepSpeed"; TRL 0.18.1 itself fails to import with transformers 5.22.2.
+from transformers import TrainerCallback, TrainingArguments
+from collabllm.dpo_trl0181 import DPOTrainer0181
+# docs/reproduction.md, CollabLLM: offline DPO, from SFT, split: the agreed split, by task.
+from collabllm.datasets.task_split import release_rows
+# docs/reproduction.md, CollabLLM: offline DPO, from SFT, trace_logging: loss, rewards, margin and pair accuracy per step.
+from collabllm.train_log import JsonlLogCallback
 import wandb
+
+
+def save_staged(model, tok, output: str) -> None:
+    """fixes: save_pretrained writes safetensors to the cluster's NFS at about 4 MB/s (8.4 GB of Qwen3.5-4B in 34
+    minutes), while sequential writes reach 33 MB/s. The model is saved to the node's local disk, then copied."""
+    import shutil
+    import tempfile
+    stage = tempfile.mkdtemp(prefix="save-staged-")
+    try:
+        model.save_pretrained(stage, safe_serialization=True)
+        tok.save_pretrained(stage)
+        os.makedirs(output, exist_ok=True)
+        for name in os.listdir(stage):
+            shutil.copyfile(os.path.join(stage, name), os.path.join(output, name))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+class SaveAtThirds(TrainerCallback):
+    """docs/reproduction.md, CollabLLM: offline DPO, from SFT, evaluation_loop: "3 validation checkpoints": a checkpoint
+    after 1/3, 2/3 and all of the updates."""
+
+    def __init__(self, total_steps: int):
+        self.steps = {max(1, round(total_steps * k / 3)) for k in (1, 2, 3)}
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step in self.steps:
+            control.should_save = True
+        return control
 
 
 # --------------------------------------------------------------------------- #
@@ -90,6 +126,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max_prompt_length", type=int, default=4096) 
     p.add_argument("--max_new_tokens", type=int, default=2048) 
     p.add_argument("--minimum_gap", type=float, default=0.02) 
+    # docs/reproduction.md, CollabLLM: offline DPO, from SFT, training_data and split: with --split_file, only the pairs
+    # of the benchmark's 450 training tasks, and no eval split.
+    p.add_argument("--split_file", type=str, default=None)
+    p.add_argument("--benchmark",  type=str, default=None, help="math-hard, bigcodebench or medium")
+    p.add_argument("--max_steps", type=int, default=-1, help="stop after this many updates, for a smoke test")
 
     # Precision / hardware
     p.add_argument("--device", type=str, default="cuda")
@@ -166,7 +207,15 @@ def main() -> None:
     dist.barrier()
 
     # Dataset
-    ds = MultiturnDataset(args.dataset_repo).to_dpo_dataset(eval_ratio=args.eval_ratio, minimum_gap=args.minimum_gap)
+    # docs/reproduction.md, CollabLLM: offline DPO, from SFT, training_data: "The same pairs, from the 450 training tasks
+    # only"; evaluation_loop: "the trainer's eval loss is off".
+    if args.split_file:
+        source = release_rows(args.split_file, args.benchmark, "train")
+        args.eval_ratio = 0.0
+    else:
+        source = args.dataset_repo
+    ds = MultiturnDataset(source).to_dpo_dataset(eval_ratio=args.eval_ratio, minimum_gap=args.minimum_gap)
+    print(f"DPO pairs: {len(ds['train'])} training, {len(ds['eval'])} eval")
 
     # Bits-and-bytes
     bnb_cfg = BitsAndBytesConfig(
@@ -187,58 +236,60 @@ def main() -> None:
     ) if args.use_lora else None
     
     # Load model
-    model, tok = load_model_and_tokenizer(
-        args.model_name,
-        bnb_cfg=bnb_cfg,
-        lora_cfg=lora_cfg,
-        device=args.device,
-        is_eval=False,
-    )
-
-    # DeepSpeed zero
-    ds_cfg = {
-        "zero_optimization": {
-            "stage": 2,
-            "overlap_comm": True,
-            "reduce_bucket_size": "auto",
-            "contiguous_gradients": True,
-            "offload_optimizer": {"device": "none"},
-            "offload_param": {"device": "none"},
-        },
-        "gradient_clipping": "auto",
-        "train_batch_size": "auto",
-        "train_micro_batch_size_per_gpu": args.per_device_train_batch_size,
-        "gradient_accumulation_steps": args.gradient_accumulation_steps,
-        "steps_per_print": 200,
-    }
+    # docs/reproduction.md, CollabLLM: offline DPO, from SFT, trainable_part: "the SFT adapter merged into Qwen3.5-4B in
+    # fp32, a new adapter of the same configuration, and the merged model as reference"; base_model: Qwen3.5-4B in
+    # bf16. TRL 0.18.1 did the same merge inside DPOTrainer (a PeftModel with a peft_config), on the base model that
+    # from_pretrained loads in fp32 by default in transformers 4.
+    pc = PeftConfig.from_pretrained(args.model_name)
+    base = AutoModelForCausalLM.from_pretrained(pc.base_model_name_or_path, dtype=torch.float32,
+                                                device_map={"": "cpu"}, trust_remote_code=True)
+    merged = PeftModel.from_pretrained(base, args.model_name).merge_and_unload()
+    merged = merged.to(torch.bfloat16)
+    tok = AutoTokenizer.from_pretrained(pc.base_model_name_or_path, trust_remote_code=True)
+    # fixes: the new adapter's config names the base model that the SFT adapter was trained on, so the evaluation
+    # (inference.py loads PeftConfig.base_model_name_or_path) would serve the DPO adapter without the SFT weights. The
+    # merged SFT model is saved in bf16, the weights that the adapter trains on, and named as the adapter's base.
+    merged_dir = os.path.join(args.output_dir, "sft-merged")
+    if local_rank == 0:
+        save_staged(merged, tok, merged_dir)
+    merged = merged.to(args.device)
+    model = get_peft_model(merged, lora_cfg)
+    model.peft_config["default"].base_model_name_or_path = merged_dir
+    tok.padding_side, tok.pad_token = "right", tok.eos_token
+    model.print_trainable_parameters()
 
     # Trainer config
-    train_args = DPOConfig(
-        beta=0.1,
-        loss_type="sigmoid",
+    # docs/reproduction.md, CollabLLM: offline DPO, from SFT, training_framework: no DeepSpeed; hardware_and_step_layout:
+    # "One A6000; 4 right-padded pairs per micro-batch, accumulated to 64; full logits; a reference pass every step;
+    # gradient checkpointing". beta, the loss type and the lengths go to DPOTrainer0181, as DPOConfig gave them.
+    # evaluation_loop: the trainer's eval loss is off; checkpoints after 1/3, 2/3 and all of the updates.
+    micro_batches = math.ceil(len(ds["train"]) / args.per_device_train_batch_size)
+    steps_per_epoch = max(math.ceil(micro_batches / args.gradient_accumulation_steps), 1)
+    total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.num_train_epochs
+    train_args = TrainingArguments(
         max_grad_norm=1.0,
         optim="adamw_torch",
-        report_to="wandb",
-        do_eval=True,
-        eval_steps=args.eval_steps, 
-        save_strategy='epoch',
-        eval_strategy="steps",
+        # trace_logging: the code hard-codes report_to="wandb", so a run needs a wandb login
+        report_to="wandb" if args.wandb_project else "none",
+        save_strategy="no",
+        eval_strategy="no",
         gradient_checkpointing=True,  
         lr_scheduler_type="cosine",
-        metric_for_best_model="eval_loss",
-        warmup_ratio=args.warmup_ratio,
+        # docs/reproduction.md, CollabLLM: offline DPO, from SFT, training_framework: transformers 5.22 takes the warm-up
+        # ratio as a float warmup_steps.
+        warmup_steps=args.warmup_ratio,
         learning_rate=args.learning_rate,
         logging_steps=args.logging_steps,
         num_train_epochs=args.num_train_epochs,
+        max_steps=args.max_steps,
         save_total_limit=args.save_total_limit,
+        # docs/split-and-compute.md, common: no optimizer state in the checkpoints, which the evaluation does not read.
+        save_only_model=True,
         gradient_checkpointing_kwargs={'use_reentrant': False},
-        max_length=args.max_new_tokens, 
-        max_prompt_length=args.max_prompt_length, 
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         run_name=args.output_dir,
         output_dir=args.output_dir,
-        deepspeed=ds_cfg, 
         fp16=not torch.cuda.is_bf16_supported(), 
         bf16=torch.cuda.is_bf16_supported(),
     )
@@ -255,23 +306,31 @@ def main() -> None:
         )
     
     def process(row):
-        reference = tok.apply_chat_template(row["prompt"] + [{'role': 'assistant', 'content': row["chosen"]}], tokenize=False)
-        row["prompt"] = tok.apply_chat_template(row["prompt"], tokenize=False, add_generation_prompt=True)
+        # docs/reproduction.md, CollabLLM: offline DPO, from SFT, base_model: Qwen3.5's template with thinking off, in the
+        # reference and in the prompt.
+        reference = tok.apply_chat_template(row["prompt"] + [{'role': 'assistant', 'content': row["chosen"]}], tokenize=False, enable_thinking=False)
+        row["prompt"] = tok.apply_chat_template(row["prompt"], tokenize=False, add_generation_prompt=True, enable_thinking=False)
         row["chosen"] = row["chosen"].strip() + tok.eos_token
         row["rejected"] = row["rejected"].strip() +  tok.eos_token
-        assert row["prompt"] + row["chosen"] == reference
+        # docs/reproduction.md, CollabLLM: offline DPO, from SFT, training_framework: "The prompt-and-answer assertion at
+        # offline_dpo.py:262 must still hold under Qwen3.5's template". Llama 3.1's template ends the reference with
+        # the eos token; Qwen3.5's writes a newline after its eos token <|im_end|>, which the assertion allows.
+        assert reference in (row["prompt"] + row["chosen"], row["prompt"] + row["chosen"] + "\n"), (row["prompt"] + row["chosen"], reference)
         return row
 
     ds["train"] = ds["train"].map(process, load_from_cache_file=False)
     ds["eval"] = ds["eval"].map(process, load_from_cache_file=False)
+    ds["train"] = ds["train"].select_columns(["prompt", "chosen", "rejected"])
 
-    trainer = DPOTrainer(
+    trainer = DPOTrainer0181(
         model=model,
         train_dataset=ds["train"],
-        eval_dataset=ds["eval"],
         processing_class=tok,
-        peft_config=lora_cfg,
         args=train_args,
+        beta=0.1,
+        max_length=args.max_new_tokens,
+        max_prompt_length=args.max_prompt_length,
+        callbacks=[JsonlLogCallback(os.path.join(args.output_dir, "train_log.jsonl")), SaveAtThirds(total_steps)],
     )
     trainer.train(resume_from_checkpoint=args.resume_ckpt_dir)
 

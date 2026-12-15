@@ -3,6 +3,8 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import litellm
+# docs/reproduction.md, CollabLLM: SFT, trace_logging: the extractor's calls go into the conversation's trace.
+from collabllm import trace
 from collabllm.prompts import EXTRACT_MULTITURN_COMPLETION_PROMPT
 from collabllm.utils.template import parse_messages
 from collabllm.utils.extract_json_reliable import extract_json
@@ -100,9 +102,12 @@ class SingleTurnOrChatMetric:
             extraction_requirement=prefix_msg + metadata.get("extraction_requirement", ""),
         )
 
-        response = litellm.completion(
-            **self.llm_kwargs, messages=[{"role": "user", "content": prompt}]
-        ).choices[0].message.content
+        # docs/reproduction.md, CollabLLM: SFT, trace_logging: the extractor's prompt and output go into the trace; the
+        # code passes its output only to logger.info.
+        completion, record = trace.completion(
+            f"extractor:{self.extract_type}", **self.llm_kwargs, messages=[{"role": "user", "content": prompt}]
+        )
+        response = completion.choices[0].message.content
 
         try:
             payload = (
@@ -116,6 +121,7 @@ class SingleTurnOrChatMetric:
                 and {"thought", "final_completion"} <= payload.keys()
             ):
                 raise ValueError("Unexpected keys in extraction payload.")
+            record["parsed"] = payload["final_completion"]
             return payload["final_completion"]
 
         except Exception as e:
