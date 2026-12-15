@@ -38,7 +38,7 @@ class UserSimulator(object):
         response = None
         for _ in range(self.num_retries):
             # docs/reproduction.md, CollabLLM: SFT, trace_logging: the call is recorded with its prompt, raw output,
-            # tokens and cost; llm_api_source: a 402, 401 or 403 raises trace.ApiStop.
+            # tokens and cost; llm_api_source: a stop (a 401, 402 or 403, or a failed proxy) raises trace.ApiStop.
             completion, record = trace.completion(
                 "user",
                 **self.llm_kwargs,

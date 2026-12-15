@@ -128,8 +128,8 @@ class AccuracyMetric(BaseMetric):
                     num_retries=self.num_retries
                 )
                 full_response = completion.choices[0].message.content
-            # fixes: a 402, 401 or 403 (the key's limit reached) was retried 50 times 60 s apart; trace.ApiStop now
-            # ends the evaluation, which resumes after the limit resets.
+            # fixes: a 401, 402 or 403, or a failed proxy, was retried 50 times 60 s apart; trace.ApiStop now ends
+            # the evaluation, which resumes from its lines after resume.sh.
             except trace.ApiStop:
                 raise
             except Exception as e:

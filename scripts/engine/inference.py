@@ -218,10 +218,8 @@ def _item_id(ex, idx, task_key):
 def _done_ids(output_dir):
     done = set()
     for path in glob.glob(os.path.join(output_dir, "conversations*.jsonl")):
-        with open(path) as f:
-            for line in f:
-                if line.strip():
-                    done.add(json.loads(line)["item"])
+        # docs/reproduction.md, CollabLLM: SFT, llm_api_source: a line that a stopped job cut is skipped
+        done.update(r["item"] for r in trace.read_jsonl(path))
     return done
 
 
@@ -229,8 +227,7 @@ def _aggregate(args, n_items):
     """eval_results.json over every line of the run's conversations*.jsonl, as the code averages over all ranks."""
     rows = []
     for path in sorted(glob.glob(os.path.join(args.output_dir, "conversations*.jsonl"))):
-        with open(path) as f:
-            rows += [json.loads(line) for line in f if line.strip()]
+        rows += trace.read_jsonl(path)
     metrics = {}
     for k in args.eval_metric_names + (["helpfulness"] if args.mode == "pir-interactive" else []):
         vals = [r["metrics"][k] for r in rows if r["metrics"].get(k) is not None]
@@ -304,6 +301,8 @@ def main():
     print(f"{args.split}: {total_size} items, shard {rank}/{world_size}: {len(testset)}, pending {len(pending)}")
     out_path = os.path.join(args.output_dir, f"conversations.shard{rank}.jsonl")
     err_path = os.path.join(args.output_dir, f"errors.shard{rank}.jsonl")
+    # docs/reproduction.md, CollabLLM: SFT, llm_api_source: the next line starts after the last whole one
+    trace.cut_torn_line(out_path)
 
     lora_cfg = LoraConfig(
         r=args.peft_r,
@@ -442,8 +441,8 @@ def main():
     print(json.dumps({k: results[k] for k in list(results)[:len(args.eval_metric_names) + 6]}, indent=2))
 
     dist.destroy_process_group()
-    # docs/reproduction.md, CollabLLM: SFT, llm_api_source: at the key's limit the run stops with exit code 75 and
-    # resumes from its lines.
+    # docs/reproduction.md, CollabLLM: SFT, llm_api_source: at a stop, trace.ApiStop has written the stop file and the
+    # run exits with code 75; reproduction/jobs/api_guard.py then holds the job, which resumes from its lines.
     if api_stop is not None:
         print(f"API stop: {api_stop}", file=sys.stderr)
         sys.exit(75)

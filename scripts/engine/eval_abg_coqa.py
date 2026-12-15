@@ -178,8 +178,10 @@ def main():
         items = items[:args.limit]
     done = set()
     if os.path.exists(out_path):
-        with open(out_path) as f:
-            done = {json.loads(line)["id"] for line in f if line.strip()}
+        # docs/reproduction.md, CollabLLM: SFT, llm_api_source: a line that a stopped job cut is removed, and its
+        # question runs again
+        trace.cut_torn_line(out_path)
+        done = {r["id"] for r in trace.read_jsonl(out_path)}
     pending = [it for it in items if it["id"] not in done]
     print(f"Abg-CoQA: {len(items)} questions, pending {len(pending)}")
 
@@ -230,8 +232,7 @@ def main():
             with open(path, "a") as f:
                 f.write(json.dumps(obj, default=str) + "\n")
 
-    with open(out_path) as f:
-        rows = [json.loads(line) for line in f if line.strip()]
+    rows = trace.read_jsonl(out_path) if os.path.exists(out_path) else []
     results = summarize(rows, len(items))
     settings = vars(args)
     if args.responses:
@@ -244,8 +245,8 @@ def main():
     with open(os.path.join(args.output_dir, "abg_coqa_results.json"), "w") as f:
         json.dump(results, f, indent=2)
     print(json.dumps({k: results[k] for k in list(results)[:8]}, indent=2))
-    # docs/reproduction.md, CollabLLM: SFT, llm_api_source: at the key's limit the run stops with exit code 75 and
-    # resumes from its lines.
+    # docs/reproduction.md, CollabLLM: SFT, llm_api_source: at a stop, trace.ApiStop has written the stop file and the
+    # run exits with code 75; reproduction/jobs/api_guard.py then holds the job, which resumes from its lines.
     if api_stop is not None:
         print(f"API stop: {api_stop}", file=sys.stderr)
         sys.exit(75)
