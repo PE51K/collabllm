@@ -143,6 +143,10 @@ def completion(kind: str, record_prompt: bool = True, **kwargs: Any):
     Returns the response and its record; the caller adds the parsed score to the record.
     `kind` names the caller: user, assistant, extractor, judge:<metric>, helpfulness.
     """
+    # docs/reproduction.md, CollabLLM: SFT, llm_api_source, to_be: every call goes without reasoning, as the code's
+    # models do not reason. DeepSeek V4.1 Flash reasons by default and its reasoning counts against max_tokens: in a
+    # 50-task validation, 123 of 255 user calls spent the simulator's 1,024 tokens before any text.
+    kwargs["extra_body"] = {"reasoning": {"enabled": False}, **(kwargs.get("extra_body") or {})}
     record: Dict[str, Any] = {
         "kind": kind,
         "model": kwargs.get("model"),
