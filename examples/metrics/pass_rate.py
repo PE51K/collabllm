@@ -29,11 +29,20 @@ print("{_MARK}" + json.dumps({{"status": res[0], "details": res[1]}}, default=st
 
 
 def _check_in_subprocess(python: str, code: str, test: str, entry_point: str):
-    proc = subprocess.run(
-        [python, "-c", _RUNNER],
-        input=json.dumps({"code": code, "test": test, "entry_point": entry_point, "limits": _LIMITS}),
-        capture_output=True, text=True, timeout=600,
-    )
+    # fixes: the checks of 3 items of SFT's bigcodebench validation (checkpoint-8, job 33427, 2026-12-16) hit the 600 s
+    # timeout while node aichem stalled, and the same code took 4 to 15 s when checked again (job 33481); a timed-out
+    # check of the same code runs again, up to 3 times, before the item fails.
+    for attempt in range(3):
+        try:
+            proc = subprocess.run(
+                [python, "-c", _RUNNER],
+                input=json.dumps({"code": code, "test": test, "entry_point": entry_point, "limits": _LIMITS}),
+                capture_output=True, text=True, timeout=600,
+            )
+            break
+        except subprocess.TimeoutExpired:
+            if attempt == 2:
+                raise
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith(_MARK):
             out = json.loads(line[len(_MARK):])

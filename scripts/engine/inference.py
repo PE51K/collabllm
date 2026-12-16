@@ -358,84 +358,92 @@ def main():
             "user_generation_kwargs": args.user_generation_kwargs,
         }
     # Run local inference
-    for idx, ex in tqdm(pending, desc=f"Rank {rank} processing examples"):
-        item = _item_id(ex, idx, task_key)
-        tr = trace.open_trace()
-        started = time.time()
-        pir = None
-        try:
-            if args.mode == "collabllm":
-                chat_history = ChatSessionSimulator().run_chat_simulation(
-                    num_samples=1, # sample one conversation
-                    chat_history=None,
-                    max_new_turns=args.max_turns,
+    # fixes: an item that raised waited for a rerun by hand, so the chain stopped at the incomplete validation of SFT on
+    # bigcodebench (jobs 33425 and 33427, 2026-12-16); the job tries the items that raised again, in up to 3 passes.
+    for attempt in range(3):
+        failed = []
+        for idx, ex in tqdm(pending, desc=f"Rank {rank} processing examples"):
+            item = _item_id(ex, idx, task_key)
+            tr = trace.open_trace()
+            started = time.time()
+            pir = None
+            try:
+                if args.mode == "collabllm":
+                    chat_history = ChatSessionSimulator().run_chat_simulation(
+                        num_samples=1, # sample one conversation
+                        chat_history=None,
+                        max_new_turns=args.max_turns,
+                        task_desc=task_desc,
+                        single_turn_prompt=ex["single_turn_prompt"],
+                        add_system_prompt_ratio=1.0 if args.add_system_prompt else 0.0,
+                        verbose=False,
+                        **ensembled_kwargs
+                    )
+                    chat_history = chat_history[0]
+                else:
+                    # docs/reproduction.md, PIR: Active SFT, simulated_user: "First message: CollabLLM's simulated user on
+                    # DeepSeek, since test tasks have no release row".
+                    first = UserSimulator(task_desc=task_desc, single_turn_prompt=ex["single_turn_prompt"],
+                                          **args.user_generation_kwargs)([])
+                    pir = pir_loop.run_conversation(
+                        vllm, tok, benchmark=args.dataset_name, single_turn_prompt=ex["single_turn_prompt"],
+                        first_user_message=first, mode=args.mode.split("-", 1)[1],
+                        temperature=args.assistant_generation_kwargs.get("temperature", 0.0),
+                        top_p=args.assistant_generation_kwargs.get("top_p", 1.0),
+                        prompts=pir_prompts, user_kwargs=args.user_generation_kwargs)
+                    # docs/reproduction.md, PIR: Active SFT, evaluation_loop: "Scored by CollabLLM's metrics on the text
+                    # after </think>, as for the CollabLLM models".
+                    chat_history = pir_loop.messages_for_metrics(pir)
+
+                metrics = multiturn_aware_reward(
+                    num_samples=1, 
+                    max_new_turns=0, # evaluate the current chat
                     task_desc=task_desc,
                     single_turn_prompt=ex["single_turn_prompt"],
-                    add_system_prompt_ratio=1.0 if args.add_system_prompt else 0.0,
-                    verbose=False,
+                    single_turn_completion=ex["single_turn_completion"],
+                    metadata=ex["single_turn_metadata"],
+                    reward_generation_kwargs=args.eval_generation_kwargs,
+                    chat_history=chat_history,
+                    metric_names=args.eval_metric_names,
+                    metric_weights=[0] * len(args.eval_metric_names),
+                    max_metric_workers=args.max_metric_workers,
                     **ensembled_kwargs
                 )
-                chat_history = chat_history[0]
-            else:
-                # docs/reproduction.md, PIR: Active SFT, simulated_user: "First message: CollabLLM's simulated user on
-                # DeepSeek, since test tasks have no release row".
-                first = UserSimulator(task_desc=task_desc, single_turn_prompt=ex["single_turn_prompt"],
-                                      **args.user_generation_kwargs)([])
-                pir = pir_loop.run_conversation(
-                    vllm, tok, benchmark=args.dataset_name, single_turn_prompt=ex["single_turn_prompt"],
-                    first_user_message=first, mode=args.mode.split("-", 1)[1],
-                    temperature=args.assistant_generation_kwargs.get("temperature", 0.0),
-                    top_p=args.assistant_generation_kwargs.get("top_p", 1.0),
-                    prompts=pir_prompts, user_kwargs=args.user_generation_kwargs)
-                # docs/reproduction.md, PIR: Active SFT, evaluation_loop: "Scored by CollabLLM's metrics on the text
-                # after </think>, as for the CollabLLM models".
-                chat_history = pir_loop.messages_for_metrics(pir)
 
-            metrics = multiturn_aware_reward(
-                num_samples=1, 
-                max_new_turns=0, # evaluate the current chat
-                task_desc=task_desc,
-                single_turn_prompt=ex["single_turn_prompt"],
-                single_turn_completion=ex["single_turn_completion"],
-                metadata=ex["single_turn_metadata"],
-                reward_generation_kwargs=args.eval_generation_kwargs,
-                chat_history=chat_history,
-                metric_names=args.eval_metric_names,
-                metric_weights=[0] * len(args.eval_metric_names),
-                max_metric_workers=args.max_metric_workers,
-                **ensembled_kwargs
-            )
+                metrics = {k: float(np.mean(v)) for k, v in metrics.items()}
+                # docs/reproduction.md, PIR: Active SFT, judges: "PIR's helpfulness prompt on DeepSeek", one score per
+                # asking round, averaged over the conversation's rounds.
+                if args.mode == "pir-interactive":
+                    rounds = [(r["asking"], r["response"]) for r in pir["rounds"]]
+                    scores = [pir_loop.helpfulness(pir_prompts["helpfulness"], ex["single_turn_prompt"], q, rounds[:i],
+                                                   {k: v for k, v in args.eval_generation_kwargs.items()})
+                              for i, (q, _) in enumerate(rounds)]
+                    pir["helpfulness"] = scores
+                    metrics["helpfulness"] = float(np.mean(scores)) if scores else None
+            except trace.ApiStop as e:
+                api_stop = e
+                break
+            except Exception as e:  # noqa: BLE001
+                # one failed item does not end the run; a rerun tries it again
+                logger.exception("item %s failed", item)
+                with open(err_path, "a") as f:
+                    f.write(json.dumps({"item": item, "error": repr(e)[:2000], "calls": tr.calls}, default=str) + "\n")
+                failed.append((idx, ex))
+                continue
+            finally:
+                trace.close_trace()
 
-            metrics = {k: float(np.mean(v)) for k, v in metrics.items()}
-            # docs/reproduction.md, PIR: Active SFT, judges: "PIR's helpfulness prompt on DeepSeek", one score per
-            # asking round, averaged over the conversation's rounds.
-            if args.mode == "pir-interactive":
-                rounds = [(r["asking"], r["response"]) for r in pir["rounds"]]
-                scores = [pir_loop.helpfulness(pir_prompts["helpfulness"], ex["single_turn_prompt"], q, rounds[:i],
-                                               {k: v for k, v in args.eval_generation_kwargs.items()})
-                          for i, (q, _) in enumerate(rounds)]
-                pir["helpfulness"] = scores
-                metrics["helpfulness"] = float(np.mean(scores)) if scores else None
-        except trace.ApiStop as e:
-            api_stop = e
+            line = {"item": item, "index": idx, "split": args.split, "benchmark": args.dataset_name,
+                    "checkpoint": args.checkpoint or args.model_name, "mode": args.mode,
+                    "seconds": round(time.time() - started, 1), "metrics": metrics, "messages": chat_history,
+                    "calls": tr.calls}
+            if pir is not None:
+                line["pir"] = pir
+            with open(out_path, "a") as f:
+                f.write(json.dumps(line, default=str) + "\n")
+        if api_stop is not None or not failed:
             break
-        except Exception as e:  # noqa: BLE001
-            # one failed item does not end the run; a rerun tries it again
-            logger.exception("item %s failed", item)
-            with open(err_path, "a") as f:
-                f.write(json.dumps({"item": item, "error": repr(e)[:2000], "calls": tr.calls}, default=str) + "\n")
-            continue
-        finally:
-            trace.close_trace()
-
-        line = {"item": item, "index": idx, "split": args.split, "benchmark": args.dataset_name,
-                "checkpoint": args.checkpoint or args.model_name, "mode": args.mode,
-                "seconds": round(time.time() - started, 1), "metrics": metrics, "messages": chat_history,
-                "calls": tr.calls}
-        if pir is not None:
-            line["pir"] = pir
-        with open(out_path, "a") as f:
-            f.write(json.dumps(line, default=str) + "\n")
+        pending = failed
 
     results = _aggregate(args, total_size)
     print(json.dumps({k: results[k] for k in list(results)[:len(args.eval_metric_names) + 6]}, indent=2))
