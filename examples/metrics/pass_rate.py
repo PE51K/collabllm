@@ -28,26 +28,45 @@ print("{_MARK}" + json.dumps({{"status": res[0], "details": res[1]}}, default=st
 """
 
 
+def _run_checker(python: str, payload: str):
+    # fixes: subprocess.run waited for the end of the runner's output pipes, which processes that the tested code left
+    # behind kept open after the runner had printed its result, so the check of 1 item of SFT's bigcodebench test (job
+    # 33503, 2026-12-17) hit the 600 s timeout in all 9 attempts and the item was never scored; the runner writes to a
+    # file, the wait ends with the runner, and the processes left in its session are killed.
+    with tempfile.TemporaryFile("w+") as out:
+        proc = subprocess.Popen([python, "-c", _RUNNER], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+                                text=True, start_new_session=True)
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.close()
+            proc.wait(timeout=600)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        out.seek(0)
+        return proc.returncode, out.read()
+
+
 def _check_in_subprocess(python: str, code: str, test: str, entry_point: str):
     # fixes: the checks of 3 items of SFT's bigcodebench validation (checkpoint-8, job 33427, 2026-12-16) hit the 600 s
     # timeout while node aichem stalled, and the same code took 4 to 15 s when checked again (job 33481); a timed-out
     # check of the same code runs again, up to 3 times, before the item fails.
+    payload = json.dumps({"code": code, "test": test, "entry_point": entry_point, "limits": _LIMITS})
     for attempt in range(3):
         try:
-            proc = subprocess.run(
-                [python, "-c", _RUNNER],
-                input=json.dumps({"code": code, "test": test, "entry_point": entry_point, "limits": _LIMITS}),
-                capture_output=True, text=True, timeout=600,
-            )
+            returncode, output = _run_checker(python, payload)
             break
         except subprocess.TimeoutExpired:
             if attempt == 2:
                 raise
-    for line in reversed(proc.stdout.splitlines()):
+    for line in reversed(output.splitlines()):
         if line.startswith(_MARK):
             out = json.loads(line[len(_MARK):])
             return out["status"], out["details"]
-    raise RuntimeError(f"no result from {python} (exit {proc.returncode}): {proc.stderr[-2000:]}")
+    raise RuntimeError(f"no result from {python} (exit {returncode}): {output[-2000:]}")
 
 
 @SingleTurnOrChatMetric.register_metric("pass_rate")
