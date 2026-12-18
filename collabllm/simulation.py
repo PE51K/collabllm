@@ -214,6 +214,10 @@ class ChatSessionSimulator:
         """Batched vLLM generation (returns list of responses)."""
         from vllm.lora.request import LoRARequest
 
+        # docs/reproduction.md, CollabLLM: SFT, base_model: "Qwen3.5-4B ... with its template and thinking off"; the
+        # generation kwargs carry the template's enable_thinking to vLLM's chat.
+        generation_kwargs = dict(generation_kwargs)
+        chat_template_kwargs = generation_kwargs.pop("chat_template_kwargs", None)
         sampling_params = self._convert_to_sampling_params(generation_kwargs)
         peft_dir = self._get_peft_dir(model_name)
         if hasattr(local_model, "peft_config") and os.path.exists(peft_dir):
@@ -224,7 +228,8 @@ class ChatSessionSimulator:
 
         # vLLM can accept a list of message histories; returns list[str]
         if is_conversational({"prompt": batch_messages[0]}):
-            outs = vllm_base_model.chat(batch_messages, sampling_params=sampling_params, lora_request=lora_req, use_tqdm=False)
+            outs = vllm_base_model.chat(batch_messages, sampling_params=sampling_params, lora_request=lora_req, use_tqdm=False,
+                                        chat_template_kwargs=chat_template_kwargs)
         else:
             outs = vllm_base_model.generate(batch_messages, sampling_params=sampling_params, lora_request=lora_req, use_tqdm=False)
 

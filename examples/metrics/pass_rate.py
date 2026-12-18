@@ -6,10 +6,67 @@ import io
 import multiprocessing
 import os
 import signal
+import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional
 
 from collabllm.metric import SingleTurnOrChatMetric, BaseMetric
+
+# docs/reproduction.md, CollabLLM: SFT, judges ("unit tests ... unchanged"): BigCodeBench's tests need the pinned packages
+# of its requirements-eval.txt (Python 3.10, numpy 1.21), which the environment of Qwen3.5-4B (Python 3.12, numpy 2,
+# transformers 5.22.2) cannot hold. With BIGCODEBENCH_PYTHON set to the interpreter of such an environment, each check
+# runs there in a subprocess, with the code's untrusted_check and limits.
+_LIMITS = dict(max_as_limit=300 * 1024, max_data_limit=300 * 1024, max_stack_limit=300 * 1024,
+               min_time_limit=60, gt_time_limit=60)
+_MARK = "__PASS_RATE_RESULT__"
+_RUNNER = f"""
+import json, sys
+from bigcodebench.eval import untrusted_check
+a = json.load(sys.stdin)
+res = untrusted_check(a["code"], a["test"], a["entry_point"], **a["limits"])
+print("{_MARK}" + json.dumps({{"status": res[0], "details": res[1]}}, default=str), flush=True)
+"""
+
+
+def _run_checker(python: str, payload: str):
+    # fixes: subprocess.run waited for the end of the runner's output pipes, which processes that the tested code left
+    # behind kept open after the runner had printed its result, so the check of 1 item of SFT's bigcodebench test (job
+    # 33503, 2026-12-17) hit the 600 s timeout in all 9 attempts and the item was never scored; the runner writes to a
+    # file, the wait ends with the runner, and the processes left in its session are killed.
+    with tempfile.TemporaryFile("w+") as out:
+        proc = subprocess.Popen([python, "-c", _RUNNER], stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+                                text=True, start_new_session=True)
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.close()
+            proc.wait(timeout=600)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        out.seek(0)
+        return proc.returncode, out.read()
+
+
+def _check_in_subprocess(python: str, code: str, test: str, entry_point: str):
+    # fixes: the checks of 3 items of SFT's bigcodebench validation (checkpoint-8, job 33427, 2026-12-16) hit the 600 s
+    # timeout while node aichem stalled, and the same code took 4 to 15 s when checked again (job 33481); a timed-out
+    # check of the same code runs again, up to 3 times, before the item fails.
+    payload = json.dumps({"code": code, "test": test, "entry_point": entry_point, "limits": _LIMITS})
+    for attempt in range(3):
+        try:
+            returncode, output = _run_checker(python, payload)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt == 2:
+                raise
+    for line in reversed(output.splitlines()):
+        if line.startswith(_MARK):
+            out = json.loads(line[len(_MARK):])
+            return out["status"], out["details"]
+    raise RuntimeError(f"no result from {python} (exit {returncode}): {output[-2000:]}")
 
 
 @SingleTurnOrChatMetric.register_metric("pass_rate")
@@ -33,17 +90,13 @@ class PassRateMetric(BaseMetric):
         if completion is None:
             raise ValueError("`completion` (candidate code) must be provided.")
 
-        from bigcodebench.eval import untrusted_check
-        res = untrusted_check(
-            completion,
-            metadata["test"],
-            metadata["entry_point"],
-            max_as_limit=300 * 1024,
-            max_data_limit=300 * 1024,
-            max_stack_limit=300 * 1024,
-            min_time_limit=60,
-            gt_time_limit=60
-        )
+        # docs/reproduction.md, CollabLLM: SFT, judges: the same check in BigCodeBench's own environment.
+        python = os.environ.get("BIGCODEBENCH_PYTHON")
+        if python:
+            res = _check_in_subprocess(python, completion, metadata["test"], metadata["entry_point"])
+        else:
+            from bigcodebench.eval import untrusted_check
+            res = untrusted_check(completion, metadata["test"], metadata["entry_point"], **_LIMITS)
         passed, info = res[0] == "pass", res[1]
 
         print(info)

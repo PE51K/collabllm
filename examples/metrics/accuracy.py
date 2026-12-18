@@ -5,6 +5,8 @@ import logging
 from typing import Any, Dict, List, Optional
 import json
 import litellm
+# docs/reproduction.md, CollabLLM: SFT, trace_logging and judges: the judge's calls go into the conversation's trace.
+from collabllm import trace
 from collabllm.metric import SingleTurnOrChatMetric, BaseMetric
 from collabllm.utils.extract_json_reliable import extract_json
 
@@ -115,11 +117,21 @@ class AccuracyMetric(BaseMetric):
         # 3) Call the judge LLM                                              #
         # ------------------------------------------------------------------ #
 
+        # fixes: after num_retries failed calls or unparsable replies, `accuracy` was unbound and the metric raised
+        # UnboundLocalError; it now raises a RuntimeError that names the cause.
+        accuracy = None
         for i in range(self.num_retries):
             try:
-                full_response = litellm.completion(
-                    **self.llm_kwargs, messages=[{"role": "user", "content": eval_prompt}], num_retries=self.num_retries
-                ).choices[0].message.content
+                # docs/reproduction.md, CollabLLM: SFT, trace_logging: the judge's prompt, raw output, tokens and cost.
+                completion, record = trace.completion(
+                    "judge:accuracy", **self.llm_kwargs, messages=[{"role": "user", "content": eval_prompt}],
+                    num_retries=self.num_retries
+                )
+                full_response = completion.choices[0].message.content
+            # fixes: a 401, 402 or 403, or a failed proxy, was retried 50 times 60 s apart; trace.ApiStop now ends
+            # the evaluation, which resumes from its lines after resume.sh.
+            except trace.ApiStop:
+                raise
             except Exception as e:
                 import time
                 time.sleep(self.retry_after)
@@ -134,15 +146,20 @@ class AccuracyMetric(BaseMetric):
                     full_response = extract_json(full_response)
             except Exception as e:
                 logger.error(f"Error extracting JSON: {e}")
+                record["parse_error"] = repr(e)[:500]
                 continue
 
             if isinstance(full_response, dict):
                 keys = full_response.keys()
                 if {'thought', 'accuracy'}.issubset(keys):
                     accuracy = full_response.pop('accuracy')
+                    record["parsed"] = accuracy
                     break
                 else:
                     logger.error(f"Keys {keys} do not match expected keys. Retrying...")
+                    record["parse_error"] = f"keys {sorted(keys)}"
                     continue
 
+        if accuracy is None:
+            raise RuntimeError(f"no accuracy score in {self.num_retries} judge calls")
         return accuracy

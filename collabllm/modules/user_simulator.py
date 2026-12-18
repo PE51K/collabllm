@@ -1,6 +1,7 @@
 from typing import List
 import logging
-import litellm
+# docs/reproduction.md, CollabLLM: SFT, trace_logging: every user call goes into the conversation's trace.
+from collabllm import trace
 
 from collabllm.prompts import USER_SIMULATOR_PROMPT, COLLABLLM_TERMINATION_SIGNAL
 from collabllm.utils.template import parse_messages
@@ -32,26 +33,39 @@ class UserSimulator(object):
         )
         messages = [{"role": "user", "content": prompt}]
 
+        # fixes: after num_retries replies without the 3 keys, `response` was unbound and the call raised
+        # UnboundLocalError; it now raises a RuntimeError that names the cause.
+        response = None
         for _ in range(self.num_retries):
-            full_response = litellm.completion(
+            # docs/reproduction.md, CollabLLM: SFT, trace_logging: the call is recorded with its prompt, raw output,
+            # tokens and cost; llm_api_source: a stop (a 401, 402 or 403, or a failed proxy) raises trace.ApiStop.
+            completion, record = trace.completion(
+                "user",
                 **self.llm_kwargs,
                 messages=messages,
                 num_retries=self.num_retries,
-            ).choices[0].message.content
+            )
+            full_response = completion.choices[0].message.content
             try:
                 if isinstance(full_response, str):
                     full_response = extract_json(full_response)
             except Exception as e:
                 logger.error(f"[UserSimulator] Error extracting JSON: {e}")
+                record["parse_error"] = repr(e)[:500]
                 continue
 
             if isinstance(full_response, dict):
                 keys = full_response.keys()
                 if {'current_answer', 'thought', 'response'}.issubset(keys):
                     response = full_response.pop('response')
+                    record["parsed"] = response
                     break
                 else:
                     logger.error(f"[UserSimulator] Keys {keys} do not match expected keys. Retrying...")
+                    record["parse_error"] = f"keys {sorted(keys)}"
                     continue
-        
+
+        if response is None:
+            raise RuntimeError(f"[UserSimulator] no reply with the keys current_answer, thought and response "
+                               f"in {self.num_retries} calls")
         return response.strip()

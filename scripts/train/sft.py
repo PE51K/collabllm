@@ -55,6 +55,10 @@ from transformers import (
 import torch.distributed as dist
 from peft import PeftConfig, PeftModel, LoraConfig, get_peft_model
 from collabllm.datasets.multiturn import MultiturnDataset
+# docs/reproduction.md, CollabLLM: SFT, split: the agreed split, by task.
+from collabllm.datasets.task_split import release_rows
+# docs/reproduction.md, CollabLLM: SFT, trace_logging: loss, learning rate and gradient norm per step to a local JSONL.
+from collabllm.train_log import JsonlLogCallback
 from trl import SFTConfig, SFTTrainer
 import wandb
 
@@ -71,6 +75,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval_ratio",         type=float, default=0.1)
     p.add_argument("--lower_bound_metric", type=str, default=None)
     p.add_argument("--lower_bound",        type=float, default=0.0)
+    # docs/reproduction.md, CollabLLM: SFT, training_data and split: with --split_file, only the release rows of the
+    # benchmark's 450 training tasks are read, and the trainer's eval split is empty.
+    p.add_argument("--split_file", type=str, default=None)
+    p.add_argument("--benchmark",  type=str, default=None, help="math-hard, bigcodebench or medium")
+    # docs/reproduction.md, CollabLLM: SFT, hardware_and_step_layout: Liger's fused linear cross-entropy in place of the
+    # full logits.
+    p.add_argument("--liger_flce", action="store_true", default=False)
+    p.add_argument("--max_steps", type=int, default=-1, help="stop after this many updates, for a smoke test")
 
     # Base / adapter models
     p.add_argument("--model_name", type=str, required=True)
@@ -118,6 +130,33 @@ def parse_args() -> argparse.Namespace:
 # --------------------------------------------------------------------------- #
 # Utilities
 # --------------------------------------------------------------------------- #
+class LigerFlceSFTTrainer(SFTTrainer):
+    """docs/reproduction.md, CollabLLM: SFT, hardware_and_step_layout: "Liger's fused cross-entropy, without gradient
+    checkpointing: a step's gradient differs 1.1% from the code's". TRL 1.19 refuses Liger's fused linear cross-entropy
+    in its own Liger option, so the loss is computed here: the hidden states of the last layer go with the LM head's
+    weight into Liger's kernel, which never builds the logits tensor. The token sum is divided by the trainer's
+    num_items_in_batch, the label tokens of the whole update, as TRL's own loss does."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+        self._flce = LigerFusedLinearCrossEntropyLoss(reduction="sum", ignore_index=-100)
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        peft_model = self.accelerator.unwrap_model(model)
+        causal_lm = peft_model.get_base_model() if hasattr(peft_model, "get_base_model") else peft_model
+        # bf16 compute with the fp32 LoRA weights, as the Trainer's bf16 autocast gives the model's own forward
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            hidden = causal_lm.model(input_ids=inputs["input_ids"], attention_mask=inputs.get("attention_mask"),
+                                     use_cache=False).last_hidden_state
+            hidden = hidden[:, :-1].reshape(-1, hidden.shape[-1])
+            labels = inputs["labels"][:, 1:].reshape(-1)
+            loss = self._flce(causal_lm.lm_head.weight, hidden, labels)
+        n = num_items_in_batch if num_items_in_batch is not None else (labels != -100).sum()
+        loss = loss / torch.as_tensor(n, device=loss.device).clamp(min=1)
+        return (loss, None) if return_outputs else loss
+
+
 def load_model_and_tokenizer(
     model_name: str,
     bnb_cfg: Optional[BitsAndBytesConfig],
@@ -136,11 +175,13 @@ def load_model_and_tokenizer(
         model = PeftModel.from_pretrained(base, model_name, is_trainable=not is_eval)
         tok = AutoTokenizer.from_pretrained(pc.base_model_name_or_path, trust_remote_code=True)
     except Exception:
+        # docs/reproduction.md, CollabLLM: SFT, base_model: Qwen3.5-4B in bf16.
         model = AutoModelForCausalLM.from_pretrained(
             model_name,
             device_map={"": device},
             quantization_config=bnb_cfg,
             trust_remote_code=True,
+            dtype=torch.bfloat16,
         )
         tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
         if lora_cfg:
@@ -165,9 +206,20 @@ def main() -> None:
     dist.barrier()
 
     # Dataset
-    ds = MultiturnDataset(args.dataset_repo).to_sft_dataset(eval_ratio=args.eval_ratio,
-                                                            lower_bound_metric=args.lower_bound_metric,
-                                                            lower_bound=args.lower_bound)
+    # docs/reproduction.md, CollabLLM: SFT, training_data: "The release rows of the 450 training tasks of each release,
+    # same filter"; split: the trainer's eval loss is off, so no row is held out.
+    if args.split_file:
+        source = release_rows(args.split_file, args.benchmark, "train")
+        args.eval_ratio = 0.0
+    else:
+        source = args.dataset_repo
+    ds = MultiturnDataset(source).to_sft_dataset(eval_ratio=args.eval_ratio,
+                                                 lower_bound_metric=args.lower_bound_metric,
+                                                 lower_bound=args.lower_bound)
+    # docs/reproduction.md, CollabLLM: SFT, base_model: Qwen3.5's template with thinking off; TRL passes the row's
+    # chat_template_kwargs to apply_chat_template.
+    ds = ds.map(lambda row: {"chat_template_kwargs": {"enable_thinking": False}})
+    print(f"SFT conversations: {len(ds['train'])} training, {len(ds['eval'])} eval")
     # Bits-and-bytes
     bnb_cfg = BitsAndBytesConfig(
         load_in_4bit=args.use_4bit,
@@ -195,48 +247,44 @@ def main() -> None:
         is_eval=False,
     )
 
-    # DeepSpeed zero
-    ds_cfg = {
-        "zero_optimization": {
-            "stage": 2,
-            "overlap_comm": False,
-            "reduce_bucket_size": "auto",
-            "contiguous_gradients": True,
-            "offload_optimizer": {"device": "none"},
-            "offload_param": {"device": "none"},
-        },
-        "gradient_clipping": "auto",
-        "train_batch_size": "auto",
-        "train_micro_batch_size_per_gpu": args.per_device_train_batch_size,
-        "gradient_accumulation_steps": args.gradient_accumulation_steps,
-        "steps_per_print": 200,
-    }
+    # docs/reproduction.md, CollabLLM: SFT, training_framework: "TRL's SFTTrainer on transformers 5.22.2 and PEFT
+    # 0.22.0, no DeepSpeed"; the ZeRO-2 configuration of the code is not passed on one GPU.
+    do_eval = len(ds["eval"]) > 0
 
     # Trainer config (uses newly exposed warmup_ratio & logging_steps)
     train_cfg = SFTConfig(
         output_dir=args.output_dir,
         logging_steps=args.logging_steps,
-        warmup_ratio=args.warmup_ratio,
+        # docs/reproduction.md, CollabLLM: SFT, training_framework: transformers 5.22 takes the warm-up ratio as a float warmup_steps.
+        warmup_steps=args.warmup_ratio,
         optim="adamw_torch",
         report_to="wandb" if args.wandb_project else "none",
-        do_eval=True,
+        # docs/reproduction.md, CollabLLM: SFT, evaluation_loop: "the trainer's eval loss is off".
+        do_eval=do_eval,
         eval_steps=args.eval_steps,
         save_strategy="epoch",
-        eval_strategy="steps",
-        group_by_length=True,
-        gradient_checkpointing=True,
+        eval_strategy="steps" if do_eval else "no",
+        # docs/reproduction.md, CollabLLM: SFT, training_framework: transformers 5.22 names group_by_length as a
+        # sampling strategy.
+        train_sampling_strategy="group_by_length",
+        # docs/reproduction.md, CollabLLM: SFT, hardware_and_step_layout: "Liger's fused cross-entropy, without
+        # gradient checkpointing".
+        gradient_checkpointing=not args.liger_flce,
         lr_scheduler_type="cosine",
-        metric_for_best_model="eval_loss",
+        metric_for_best_model="eval_loss" if do_eval else None,
         learning_rate=args.learning_rate,
         num_train_epochs=args.num_train_epochs,
+        max_steps=args.max_steps,
         save_total_limit=args.save_total_limit,
-        max_seq_length=args.max_seq_length,
+        # docs/split-and-compute.md, common: no optimizer state in the checkpoints, which the evaluation does not read.
+        save_only_model=True,
+        # docs/reproduction.md, CollabLLM: SFT, training_recipe: max length 4,096; TRL 1.19 names it max_length.
+        max_length=args.max_seq_length,
         gradient_checkpointing_kwargs={'use_reentrant': False},
         per_device_train_batch_size=args.per_device_train_batch_size,
         per_device_eval_batch_size=args.per_device_eval_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         run_name=args.output_dir,
-        deepspeed=ds_cfg,
         fp16=not torch.cuda.is_bf16_supported(), 
         bf16=torch.cuda.is_bf16_supported(),  
     )
@@ -252,13 +300,18 @@ def main() -> None:
             job_type="train",
         )
     
-    trainer = SFTTrainer(
+    # docs/reproduction.md, CollabLLM: SFT, training_framework: TRL 1.19 refuses a PeftModel together with a
+    # peft_config; TRL 0.18.1 merged the fresh adapter and made a new one of the same configuration, so in both the
+    # model trains one fresh adapter of CollabLLM's LoRA configuration.
+    trainer_cls = LigerFlceSFTTrainer if args.liger_flce else SFTTrainer
+    trainer = trainer_cls(
         model=model,
         train_dataset=ds["train"],
-        eval_dataset=ds["eval"],
+        eval_dataset=ds["eval"] if do_eval else None,
         processing_class=tok,
-        peft_config=lora_cfg,
+        peft_config=None if hasattr(model, "peft_config") else lora_cfg,
         args=train_cfg,
+        callbacks=[JsonlLogCallback(os.path.join(args.output_dir, "train_log.jsonl"))],
     )
     trainer.train(resume_from_checkpoint=args.resume_ckpt_dir)
 
