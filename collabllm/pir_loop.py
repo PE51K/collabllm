@@ -195,8 +195,9 @@ def run_conversation(llm, tokenizer, *, benchmark: str, single_turn_prompt: str,
         if budget <= 0:
             ended_by = "context_budget"
             break
-        # the tags and </think> stay in the text, as in verl-tool's rollout (skip_special_tokens false)
-        params = dict(temperature=temperature, top_p=top_p, max_tokens=budget, seed=seed, skip_special_tokens=False)
+        # The request of verl-tool's chat_scheduler.py leaves skip_special_tokens at vLLM's default, true, so the end
+        # token stays out of the text; the tags and </think> are not special tokens and stay in it.
+        params = dict(temperature=temperature, top_p=top_p, max_tokens=budget, seed=seed)
         if mode == "interactive":
             params.update(stop=[ACTION_STOP], include_stop_str_in_output=True)
         out = llm.generate({"prompt_token_ids": prompt_ids + response_ids}, SamplingParams(**params),
@@ -211,8 +212,10 @@ def run_conversation(llm, tokenizer, *, benchmark: str, single_turn_prompt: str,
             break
         questions = re.findall(r"<asking>(.*?)</asking>", text, re.DOTALL)
         if not questions:
-            ended_by = "invalid_asking"
-            break
+            # </asking> without <asking>: verl-tool's serve.py returns an empty observation with done false, so the
+            # generation resumes from the text as it is, and the user is not asked.
+            ended_by = "max_turns"
+            continue
         question = questions[-1].strip()
         answer, fallback = ask_user(prompts["user"], question, rounds, TASK_DESC[benchmark], single_turn_prompt,
                                     user_kwargs)
